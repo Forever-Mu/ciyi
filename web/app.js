@@ -8,7 +8,11 @@
 import { createDB } from '../core/db.js';
 import { today, addDays, diffDays } from '../core/time.js';
 import { LocalDictionary, DictionaryService, RemoteDictionary, loadSynonymMap } from '../core/dictionary.js';
-import { parsePastedText, parseDocxBuffer, detectColumnRoles, rowsFromTable } from '../core/parse.js';
+import { parsePastedText, parseDocxBuffer, detectColumnRoles, rowsFromTable, docxToLines } from '../core/parse.js';
+import {
+  parseQuestionText, parseQuestionLines, createBank, addQuestions, listBanks, getBank,
+  deleteBank, getBankQuestions, recordQuizAnswer, bankStats, questionStats, resetBankProgress,
+} from '../core/qbank.js';
 import {
   buildImportPreview, commitImport, checkWords, applyCheckDecision,
   recordAnswer, getHomeData, searchWords, getStats, listWordLists,
@@ -37,6 +41,7 @@ const S = {
   date: today(),
   settings: {},
   session: null,        // { kind, queueIds:[], current:{q,item}, answered, stats }
+  bankSession: null,    // 题库练习会话（与背单词会话互不干扰）
   checkResult: null,
   importRows: null,
   libraryFilter: { q: '', state: 'all', offset: 0 },
@@ -49,9 +54,10 @@ let orphanNotice = 0;
 const ROUTES = {
   home: { title: '今日', sub: () => S.date },
   study: { title: '学习', sub: () => '新词与复习' },
+  bank: { title: '题库', sub: () => '选择题练习 · 不计入每日任务' },
   library: { title: '词库', sub: () => '' },
   stats: { title: '统计', sub: () => '真实数据，实时计算' },
-  settings: { title: '设置', sub: () => 'v1.1.4' },
+  settings: { title: '设置', sub: () => 'v1.2.0' },
   plan: { title: '学习计划', sub: () => '定好节奏，之后每天自动安排' },
   check: { title: '翻译核对报告', sub: () => '' },
   import: { title: '导入单词', sub: () => '' },
@@ -347,6 +353,7 @@ function render() {
   const fn = {
     home: screenHome,
     study: screenStudy,
+    bank: screenBank,
     library: screenLibrary,
     stats: screenStats,
     settings: screenSettings,
@@ -1490,6 +1497,347 @@ function editWord(w) {
 }
 
 /* ================================================================
+ *  题库（与背单词完全独立，不进每日任务）
+ * ================================================================ */
+
+function screenBank() {
+  if (S.bankSession) return renderBankPractice();
+
+  const banks = listBanks(S.db);
+  const wrap = h('div', { class: 'stack' });
+
+  wrap.appendChild(h('button', {
+    class: 'btn btn-primary btn-block',
+    onclick: () => openBankImport(),
+  }, icon('upload'), '导入题库（Word / 粘贴）'));
+
+  if (!banks.length) {
+    wrap.appendChild(h('div', { class: 'empty' }, icon('book'),
+      h('div', { class: 't', text: '还没有题库' }),
+      h('div', { class: 's', text: '导入 Word 试卷或直接粘贴题目，自动识别选择题、选项和答案' })));
+    wrap.appendChild(h('div', { class: 'notice info' }, icon('info', 16),
+      h('div', { text: '题库只用于练习，不会进入每日背单词任务，也不参与间隔重复。' })));
+    return wrap;
+  }
+
+  for (const b of banks) {
+    const st = bankStats(S.db, b.id);
+    wrap.appendChild(h('div', { class: 'card' },
+      h('div', { class: 'card-head' },
+        h('h3', { text: b.name }),
+        h('span', { class: 'hint', text: b.source_type === 'docx' ? 'Word 导入' : '粘贴导入' })),
+      h('div', { class: 'card-body stack' },
+        h('div', { class: 'stat-grid three' },
+          h('div', { class: 'stat' },
+            h('div', { class: 'k', text: '题目' }), h('div', { class: 'v', text: String(st.total) })),
+          h('div', { class: 'stat info' },
+            h('div', { class: 'k', text: '已做' }), h('div', { class: 'v', text: String(st.answered) })),
+          h('div', { class: 'stat ' + (st.accuracy >= 80 ? 'ok' : st.accuracy >= 60 ? 'warn' : 'bad') },
+            h('div', { class: 'k', text: '正确率' }), h('div', { class: 'v', text: String(st.accuracy) }))),
+        h('div', { class: 'btn-row' },
+          h('button', { class: 'btn btn-primary', onclick: () => startBankPractice(b.id, 'all') }, '开始练习'),
+          st.wrongQuestions > 0
+            ? h('button', { class: 'btn', onclick: () => startBankPractice(b.id, 'wrong') }, `错题 ${st.wrongQuestions}`)
+            : null),
+        h('div', { class: 'row-wrap', style: 'gap:8px' },
+          h('span', { class: 'tiny muted', text: `${b.created_at} 导入` }),
+          h('span', { class: 'spacer' }),
+          st.attempts > 0
+            ? h('button', { class: 'btn btn-sm btn-ghost', onclick: () => resetBankConfirm(b) }, '清空记录')
+            : null,
+          h('button', { class: 'btn btn-sm btn-ghost', onclick: () => deleteBankConfirm(b) }, icon('trash', 15))))));
+  }
+  return wrap;
+}
+
+function startBankPractice(bankId, mode) {
+  const qs = getBankQuestions(S.db, bankId, { onlyWrong: mode === 'wrong' });
+  if (!qs.length) {
+    toast(mode === 'wrong' ? '这个题库还没有错题' : '这个题库是空的', 'info');
+    return;
+  }
+  S.bankSession = {
+    bankId,
+    bank: getBank(S.db, bankId),
+    mode,
+    questions: qs,
+    index: 0,
+    chosen: new Set(),
+    answered: false,
+    lastCorrect: false,
+    stats: { done: 0, correct: 0 },
+  };
+  navigate('bank');
+}
+
+function renderBankPractice() {
+  const s = S.bankSession;
+  const total = s.questions.length;
+
+  if (s.index >= total) {
+    const acc = s.stats.done ? Math.round((s.stats.correct / s.stats.done) * 100) : 0;
+    const st = bankStats(S.db, s.bankId);
+    return h('div', { class: 'stack' },
+      h('div', { class: 'empty' }, icon('check'),
+        h('div', { class: 't', text: '这一轮练完了' }),
+        h('div', { class: 's', text: `本轮 ${s.stats.done} 题，答对 ${s.stats.correct} 题（${acc}%）` })),
+      h('div', { class: 'stat-grid three' },
+        h('div', { class: 'stat' }, h('div', { class: 'k', text: '题目总数' }), h('div', { class: 'v', text: String(st.total) })),
+        h('div', { class: 'stat info' }, h('div', { class: 'k', text: '已做' }), h('div', { class: 'v', text: String(st.answered) })),
+        h('div', { class: 'stat ' + (st.accuracy >= 80 ? 'ok' : st.accuracy >= 60 ? 'warn' : 'bad') },
+          h('div', { class: 'k', text: '总正确率' }), h('div', { class: 'v', text: String(st.accuracy) }))),
+      st.wrongQuestions > 0
+        ? h('button', { class: 'btn btn-block', onclick: () => { const id = s.bankId; S.bankSession = null; startBankPractice(id, 'wrong'); } },
+            `只练错题（${st.wrongQuestions}）`)
+        : null,
+      h('button', { class: 'btn btn-primary btn-block', onclick: () => { S.bankSession = null; render(); } },
+        '返回题库'));
+  }
+
+  const q = s.questions[s.index];
+  const multi = q.answer.length > 1;
+  const wrap = h('div', { class: 'study-wrap' });
+
+  wrap.appendChild(h('div', { class: 'row' },
+    h('button', { class: 'icon-btn', onclick: () => { S.bankSession = null; navigate('bank'); } }, icon('back')),
+    h('div', { class: 'progress' },
+      h('i', { style: `width:${Math.round((s.index / total) * 100)}%` })),
+    h('span', { class: 'tiny muted nowrap', text: `${s.index + 1}/${total}` })));
+
+  wrap.appendChild(h('div', { class: 'qcard' },
+    h('div', { class: 'qkind', text: (multi ? '多选题' : '单选题') + (s.mode === 'wrong' ? ' · 错题' : '') }),
+    h('div', { class: 'qmain cn', text: q.stem })));
+
+  for (const o of q.options) {
+    const selected = s.chosen.has(o.k);
+    let cls = 'opt';
+    if (s.answered) {
+      if (q.answer.includes(o.k)) cls += ' correct';
+      else if (selected) cls += ' wrong';
+    } else if (selected) {
+      cls += ' correct';
+    }
+    wrap.appendChild(h('button', {
+      class: cls,
+      disabled: s.answered,
+      onclick: () => chooseBankOption(o.k),
+    }, h('span', { class: 'idx', text: o.k }), h('span', { text: o.t })));
+  }
+
+  if (multi && !s.answered) {
+    wrap.appendChild(h('div', { class: 'hint-text', text: '多选题：选好后点下面的按钮提交' }));
+    wrap.appendChild(h('button', {
+      class: 'btn btn-primary btn-block',
+      disabled: s.chosen.size === 0,
+      onclick: () => submitBankAnswer(),
+    }, `提交（已选 ${[...s.chosen].sort().join('') || '无'}）`));
+  }
+
+  if (s.answered) {
+    const ok = s.lastCorrect;
+    wrap.appendChild(h('div', { class: 'feedback ' + (ok ? 'ok' : 'bad') },
+      h('div', { class: 'fhead' }, icon(ok ? 'check' : 'alert', 18),
+        h('span', { text: ok ? '回答正确' : '答错了' })),
+      h('div', { class: 'cn', text: `正确答案：${q.answer}` }),
+      h('div', { class: 'cn', text: `你选的：${[...s.chosen].sort().join('') || '无'}` }),
+      q.explanation ? h('div', { class: 'ex', text: q.explanation }) : null));
+
+    wrap.appendChild(h('button', {
+      class: 'btn btn-primary btn-block',
+      onclick: () => nextBankQuestion(),
+    }, s.index + 1 >= total ? '查看结果' : '下一题'));
+  }
+
+  return wrap;
+}
+
+function chooseBankOption(k) {
+  const s = S.bankSession;
+  if (!s || s.answered) return;
+  const q = s.questions[s.index];
+
+  if (q.answer.length > 1) {
+    if (s.chosen.has(k)) s.chosen.delete(k);
+    else s.chosen.add(k);
+    render();
+    return;
+  }
+
+  s.chosen = new Set([k]);
+  submitBankAnswer();
+}
+
+function submitBankAnswer() {
+  const s = S.bankSession;
+  if (!s || s.answered) return;
+  const q = s.questions[s.index];
+  const chosen = [...s.chosen].sort().join('');
+  const correct = chosen === q.answer;
+
+  recordQuizAnswer(S.db, {
+    questionId: q.id, bankId: s.bankId, chosen, isCorrect: correct, date: S.date,
+  });
+  scheduleSave();
+
+  s.answered = true;
+  s.lastCorrect = correct;
+  s.stats.done++;
+  if (correct) s.stats.correct++;
+  render();
+}
+
+function nextBankQuestion() {
+  const s = S.bankSession;
+  if (!s) return;
+  s.index++;
+  s.chosen = new Set();
+  s.answered = false;
+  s.lastCorrect = false;
+  render();
+}
+
+function openBankImport() {
+  const ta = h('textarea', {
+    class: 'textarea',
+    placeholder: '粘贴题目，例如：\n\n1. 中国最长的河流是？\nA. 黄河\nB. 长江\nC. 珠江\nD. 黑龙江\n答案：B\n\n也支持题干和选项写在同一行。',
+  });
+
+  const fileInput = h('input', {
+    type: 'file', accept: '.docx', style: 'display:none',
+    onchange: async (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (!f) return;
+      try {
+        const buf = new Uint8Array(await f.arrayBuffer());
+        const res = docxToLines(buf, window.fflate.unzipSync);
+        if (res.error) { toast(res.error, 'bad', 3200); return; }
+        if (!res.lines.length) { toast('文档里没有可识别的文字', 'warn'); return; }
+        const parsed = parseQuestionLines(res.lines);
+        m.close();
+        showBankPreview(parsed, 'docx', f.name.replace(/\.docx$/i, ''));
+      } catch (err) {
+        toast('解析失败：' + err.message, 'bad');
+      }
+      e.target.value = '';
+    },
+  });
+
+  const body = h('div', { class: 'stack' },
+    h('div', { class: 'notice info' }, icon('info', 16),
+      h('div', { text: '自动识别题干、A–F 选项和答案。答案支持「答案：A」「【答案】A」「（A）」「参考答案：AB」等写法；选项可以与题干在同一行。' })),
+    ta,
+    fileInput,
+    h('button', { class: 'btn btn-block', onclick: () => fileInput.click() },
+      icon('upload'), '选择 .docx 文件'));
+
+  const m = sheet({
+    title: '导入题库',
+    body,
+    footer: [
+      h('button', { class: 'btn btn-outline', text: '取消', onclick: () => m.close() }),
+      h('button', {
+        class: 'btn btn-primary', text: '解析',
+        onclick: () => {
+          const text = ta.value;
+          if (!text.trim()) { toast('请先粘贴题目', 'warn'); return; }
+          const parsed = parseQuestionText(text);
+          m.close();
+          showBankPreview(parsed, 'paste', '');
+        },
+      }),
+    ],
+  });
+}
+
+function showBankPreview(parsed, sourceType, sourceName) {
+  if (!parsed.questions.length) {
+    toast('没有识别到题目，检查一下格式', 'warn', 3200);
+    return;
+  }
+
+  const valid = parsed.questions.filter((q) => q.valid);
+  const invalid = parsed.questions.filter((q) => !q.valid);
+
+  const listEl = h('div', { class: 'list' });
+  for (const q of parsed.questions.slice(0, 100)) {
+    listEl.appendChild(h('div', { class: 'list-item' },
+      h('div', { class: 'main' },
+        h('div', { class: 't', text: q.stem.slice(0, 44) || '（无题干）' }),
+        h('div', { class: 's', text: q.options.map((o) => o.k + '.' + o.t).join('  ') })),
+      h('span', {
+        class: 'badge ' + (q.valid ? 'ok' : 'warn'),
+        text: q.valid ? q.answer : (q.issues[0] || '无效'),
+      })));
+  }
+
+  const nameInput = h('input', {
+    class: 'input', placeholder: '题库名称',
+    value: sourceName || ('题库 ' + S.date),
+  });
+
+  const body = h('div', { class: 'stack' },
+    h('div', { class: 'notice ' + (invalid.length ? 'warn' : 'info') }, icon('info', 16),
+      h('div', { text: `解析到 ${parsed.questions.length} 题：可用 ${valid.length} 题` +
+        (invalid.length ? `，${invalid.length} 题没识别完整，会被跳过` : '') + '。' })),
+    nameInput,
+    h('div', { class: 'card' },
+      h('div', { class: 'card-head' }, h('h3', { text: '题目预览' })),
+      listEl));
+
+  const m = sheet({
+    title: '导入预览',
+    body,
+    footer: [
+      h('button', { class: 'btn btn-outline', text: '取消', onclick: () => m.close() }),
+      h('button', {
+        class: 'btn btn-primary',
+        disabled: valid.length === 0,
+        onclick: () => {
+          const name = nameInput.value.trim() || ('题库 ' + S.date);
+          const bankId = createBank(S.db, { name, sourceType, sourceName });
+          const res = addQuestions(S.db, bankId, valid);
+          scheduleSave();
+          m.close();
+          toast(`题库已创建：${res.inserted} 题`, 'ok', 2600);
+          render();
+        },
+      }, `导入 ${valid.length} 题`),
+    ],
+  });
+}
+
+function deleteBankConfirm(bank) {
+  confirmDialog({
+    title: '删除题库？',
+    message: `将删除「${bank.name}」及其全部练习记录。`,
+    detail: '此操作不可撤销，但不影响单词库。',
+    confirmText: '删除题库',
+    danger: true,
+  }).then((ok) => {
+    if (!ok) return;
+    deleteBank(S.db, bank.id);
+    scheduleSave();
+    toast('题库已删除', 'ok');
+    render();
+  });
+}
+
+function resetBankConfirm(bank) {
+  confirmDialog({
+    title: '清空练习记录？',
+    message: `将清空「${bank.name}」的答题记录，题目本身保留。`,
+    confirmText: '清空记录',
+    danger: true,
+  }).then((ok) => {
+    if (!ok) return;
+    resetBankProgress(S.db, bank.id);
+    scheduleSave();
+    toast('练习记录已清空', 'ok');
+    render();
+  });
+}
+
+/* ================================================================
  *  统计
  * ================================================================ */
 function screenStats() {
@@ -1773,7 +2121,7 @@ function screenSettings() {
     h('div', { class: 'card' },
       h('div', { class: 'card-head' }, h('h3', { text: '关于' })),
       h('div', { class: 'card-body stack', style: 'gap:8px' },
-        h('div', { class: 'hint-text', text: '词忆 v1.1.4 · 纯本地离线背单词' }),
+        h('div', { class: 'hint-text', text: '词忆 v1.2.0 · 纯本地离线背单词' }),
         h('div', { class: 'hint-text', text: '词典数据来源：ECDICT（MIT 开源英汉词典）' }),
         h('div', { class: 'hint-text', text: '在线补充：dictionaryapi.dev' })))
   );

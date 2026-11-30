@@ -133,6 +133,38 @@ export function extractDocumentXml(buf, unzipSync) {
   return Buffer.from(bytes).toString('utf8');
 }
 
+/**
+ * 把 docx 抽成纯文本行（题库导入用）
+ * 段落按原文顺序输出，表格每行拼成一行（单元格之间用制表符）
+ *
+ * @returns {{lines:string[], error:string|null, tables?:number, paragraphs?:number}}
+ */
+export function docxToLines(buf, unzipSync) {
+  let xml;
+  try {
+    xml = extractDocumentXml(buf, unzipSync);
+  } catch (e) {
+    return { lines: [], error: '文件已损坏或不是有效的 .docx（无法解压）：' + (e.message || e) };
+  }
+  if (!xml) {
+    return { lines: [], error: '这不是有效的 .docx 文件（找不到 word/document.xml）' };
+  }
+
+  const { tables, paragraphs } = extractDocxContent(xml);
+  const lines = [];
+
+  for (const p of paragraphs) lines.push(p);
+
+  for (const table of tables) {
+    for (const row of table) {
+      const cells = row.map((c) => (c || '').trim()).filter(Boolean);
+      if (cells.length) lines.push(cells.join('\t'));
+    }
+  }
+
+  return { lines, error: null, tables: tables.length, paragraphs: paragraphs.length };
+}
+
 /* ================================================================
  *  单行解析（纯文本）
  * ================================================================ */

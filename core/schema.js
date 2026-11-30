@@ -154,6 +154,41 @@ export const DDL = [
    )`,
   `CREATE INDEX IF NOT EXISTS ix_plan_status ON study_plan(status)`,
 
+  /* ------------------------------------------------ 题库（独立于背单词） */
+  `CREATE TABLE IF NOT EXISTS quiz_banks (
+     id            INTEGER PRIMARY KEY AUTOINCREMENT,
+     name          TEXT    NOT NULL,
+     source_type   TEXT    NOT NULL,          -- docx | paste
+     source_name   TEXT,
+     question_count INTEGER NOT NULL DEFAULT 0,
+     created_at    TEXT    NOT NULL
+   )`,
+
+  `CREATE TABLE IF NOT EXISTS quiz_questions (
+     id          INTEGER PRIMARY KEY AUTOINCREMENT,
+     bank_id     INTEGER NOT NULL REFERENCES quiz_banks(id) ON DELETE CASCADE,
+     position    INTEGER NOT NULL DEFAULT 0,
+     stem        TEXT    NOT NULL,
+     options     TEXT    NOT NULL,            -- JSON: [{"k":"A","t":"..."}]
+     answer      TEXT    NOT NULL DEFAULT '', -- 'A' 或 'AB'
+     explanation TEXT,
+     raw         TEXT,
+     created_at  TEXT    NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS ix_qq_bank ON quiz_questions(bank_id, position)`,
+
+  `CREATE TABLE IF NOT EXISTS quiz_records (
+     id          INTEGER PRIMARY KEY AUTOINCREMENT,
+     question_id INTEGER NOT NULL REFERENCES quiz_questions(id) ON DELETE CASCADE,
+     bank_id     INTEGER NOT NULL REFERENCES quiz_banks(id) ON DELETE CASCADE,
+     chosen      TEXT,
+     is_correct  INTEGER NOT NULL,
+     local_date  TEXT    NOT NULL,
+     created_at  TEXT    NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS ix_qr_question ON quiz_records(question_id)`,
+  `CREATE INDEX IF NOT EXISTS ix_qr_bank ON quiz_records(bank_id)`,
+
   /* ------------------------------------------------ 设置 */
   `CREATE TABLE IF NOT EXISTS app_settings (
      key   TEXT PRIMARY KEY,

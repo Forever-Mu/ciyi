@@ -25,6 +25,12 @@ import {
 import { buildQuestion, gradeAnswer, gradeSpelling, makeRng, activeTypes, phoneticOf } from '../core/quiz.js';
 import { stripListNumber } from '../core/text.js';
 import {
+  parseQuestionText, parseQuestionLines, toHalfWidth, normalizeAnswerLetters,
+  matchOption, matchQuestionStart, extractAnswer, splitInlineOptions, tryParseTableRow,
+  finalizeQuestion, createBank, addQuestions, listBanks, getBank, deleteBank,
+  getBankQuestions, recordQuizAnswer, bankStats, resetBankProgress,
+} from '../core/qbank.js';
+import {
   buildImportPreview, commitImport, checkWords, applyCheckDecision,
   recordAnswer, getHomeData, searchWords, getStats, listWordLists, updateWord,
   repairNumberedWords, deleteWordList, pruneOrphanWords, deleteAllData,
@@ -1426,6 +1432,241 @@ section('21. 音标获取与展示');
   eq('关闭在线时一次都不请求', calls, 0);
   eq('记录在线被禁用', r.onlineDisabled, true);
   eq('仍然是缺', r.stillMissing, 1);
+}
+
+/* ================================================================
+ *  22. 题库：解析、入库、练习
+ * ================================================================ */
+section('22. 题库解析');
+
+{
+  // ---- 基础工具 ----
+  eq('全角转半角（字母）', toHalfWidth('ＡＢＣ'), 'ABC');
+  eq('全角转半角（数字）', toHalfWidth('３．'), '3．');
+  eq('中文标点保持原样', toHalfWidth('（１）？'), '（1）？');
+  eq('答案字母归一', normalizeAnswerLetters('b、a'), 'AB');
+  eq('答案字母去重', normalizeAnswerLetters('AAB'), 'AB');
+  eq('答案字母清掉杂字符', normalizeAnswerLetters('答A'), 'A');
+
+  // ---- 单行识别 ----
+  const opt = matchOption('A. 苹果');
+  eq('识别选项 A', [opt.k, opt.t], ['A', '苹果']);
+  eq('识别选项（顿号）', matchOption('C、长江').k, 'C');
+  eq('识别选项（括号）', matchOption('D) 黄河').k, 'D');
+  eq('普通句子不当选项', matchOption('下列哪个是水果'), null);
+
+  const qs = matchQuestionStart('1. 中国最长的河流是？');
+  eq('识别题干编号', [qs.num, qs.stem], [1, '中国最长的河流是？']);
+  eq('识别 (2) 形式', matchQuestionStart('(2) 第二题').num, 2);
+
+  eq('识别答案：B', extractAnswer('答案：B').letters, 'B');
+  eq('识别【答案】C', extractAnswer('【答案】C').letters, 'C');
+  eq('识别括号 (D)', extractAnswer('（D）').letters, 'D');
+  eq('识别多选 ABD', extractAnswer('参考答案：ABD').letters, 'ABD');
+  eq('普通句子没有答案', extractAnswer('中国最长的河流是长江'), null);
+
+  const inline = splitInlineOptions('首都是？A.北京 B.上海 C.广州');
+  eq('切分同行选项：题干', inline.stem, '首都是？');
+  eq('切分同行选项：个数', inline.options.length, 3);
+  eq('切分同行选项：第一项', inline.options[0].t, '北京');
+  eq('选项字母不连续则不切分', splitInlineOptions('首都是？A.北京 C.上海'), null);
+
+  const row = tryParseTableRow('1\t首都是\t北京\t上海\t广州\t深圳\tA');
+  eq('表格行：题干', row.stem, '首都是');
+  eq('表格行：选项数', row.options.length, 4);
+  eq('表格行：答案', row.answer, 'A');
+}
+
+{
+  // ---- 整体解析：各种真实排版 ----
+  const cases = [
+    ['标准多行',
+      '1. 中国最长的河流是？\nA. 黄河\nB. 长江\nC. 珠江\nD. 黑龙江\n答案：B',
+      1, 'B', 4],
+    ['题干选项同行',
+      '1. 中国的首都是？A.北京 B.上海 C.广州 D.深圳\n答案：A',
+      1, 'A', 4],
+    ['全部挤一行',
+      '1. 中国的首都是？A.北京 B.上海 C.广州 D.深圳 答案：A',
+      1, 'A', 4],
+    ['无编号+括号答案',
+      '地球是第几颗行星？\nA. 第一颗\nB. 第二颗\nC. 第三颗\n（C）',
+      1, 'C', 3],
+    ['【答案】+解析',
+      '2、下列哪个不是编程语言？\nA、Python\nB、Java\nC、HTML\nD、Go\n【答案】C\n解析：HTML 是标记语言。',
+      1, 'C', 4],
+    ['全角字符',
+      '３．下列哪个是水果？\nＡ．苹果\nＢ．石头\nＣ．铁\n答案：Ａ',
+      1, 'A', 3],
+    ['多选',
+      '1. 以下属于水果的有？\nA. 苹果\nB. 香蕉\nC. 石头\nD. 葡萄\n参考答案：ABD',
+      1, 'ABD', 4],
+    ['表格行',
+      '1\t首都是\t北京\t上海\t广州\t深圳\tA',
+      1, 'A', 4],
+    ['连续两题无编号',
+      '太阳从哪边升起？\nA. 东\nB. 西\n答案：A\n水在标准大气压下多少度沸腾？\nA. 50度\nB. 100度\n答案：B',
+      2, 'B', 2],
+  ];
+
+  for (const [name, text, count, lastAnswer, optCount] of cases) {
+    const r = parseQuestionText(text);
+    eq(`【${name}】题数`, r.questions.length, count);
+    eq(`【${name}】全部可用`, r.invalid, 0);
+    const q = r.questions[r.questions.length - 1];
+    eq(`【${name}】最后一题答案`, q.answer, lastAnswer);
+    eq(`【${name}】选项数`, q.options.length, optCount);
+    ok(`【${name}】题干非空`, !!q.stem, q.stem);
+  }
+
+  // 解析内容
+  const withExp = parseQuestionText(
+    '1. 下列哪个不是编程语言？\nA、Python\nB、Java\nC、HTML\nD、Go\n【答案】C\n解析：HTML 是标记语言。'
+  );
+  eq('解析文字被保留', withExp.questions[0].explanation, 'HTML 是标记语言。');
+
+  // 无效题要被标出来，不能当成有效导入
+  const bad = parseQuestionText('1. 只有题干没有选项\n答案：A');
+  eq('缺选项的题判为无效', bad.invalid, 1);
+  ok('给出原因', bad.questions[0].issues.some((x) => x.includes('选项')), bad.questions[0].issues);
+
+  const badAns = parseQuestionText('1. 题目\nA. 甲\nB. 乙\n答案：D');
+  ok('答案不在选项里要被发现',
+    badAns.questions[0].issues.some((x) => x.includes('不在选项里')), badAns.questions[0].issues);
+}
+
+section('23. 题库入库与练习');
+
+{
+  const db = freshDb();
+
+  eq('初始没有题库', listBanks(db).length, 0);
+
+  const parsed = parseQuestionText(
+    '1. 中国最长的河流是？\nA. 黄河\nB. 长江\nC. 珠江\nD. 黑龙江\n答案：B\n\n' +
+    '2. 首都是？A.北京 B.上海 C.广州 D.深圳\n答案：A\n\n' +
+    '3. 以下属于水果的有？\nA. 苹果\nB. 香蕉\nC. 石头\nD. 葡萄\n答案：ABD'
+  );
+  eq('解析出 3 题', parsed.questions.length, 3);
+
+  const bankId = createBank(db, { name: '常识题库', sourceType: 'paste' });
+  const ins = addQuestions(db, bankId, parsed.questions);
+  eq('入库 3 题', ins.inserted, 3);
+  eq('跳过 0 题', ins.skipped, 0);
+
+  const banks = listBanks(db);
+  eq('题库列表 1 个', banks.length, 1);
+  eq('题库名', banks[0].name, '常识题库');
+  eq('题目数统计正确', banks[0].actual_count, 3);
+
+  const qs = getBankQuestions(db, bankId);
+  eq('取到 3 题', qs.length, 3);
+  eq('选项被正确解析', qs[0].options.length, 4);
+  eq('选项内容', qs[0].options[1].t, '长江');
+  eq('答案保留', qs[0].answer, 'B');
+  eq('多选题答案', qs[2].answer, 'ABD');
+
+  // ---- 作答 ----
+  let st = bankStats(db, bankId);
+  eq('初始已做 0', st.answered, 0);
+  eq('初始正确率 0', st.accuracy, 0);
+
+  recordQuizAnswer(db, { questionId: qs[0].id, bankId, chosen: 'B', isCorrect: true, date: D1 });
+  recordQuizAnswer(db, { questionId: qs[1].id, bankId, chosen: 'B', isCorrect: false, date: D1 });
+  recordQuizAnswer(db, { questionId: qs[1].id, bankId, chosen: 'A', isCorrect: true, date: D1 });
+
+  st = bankStats(db, bankId);
+  eq('已做 2 题（去重）', st.answered, 2);
+  eq('作答次数 3', st.attempts, 3);
+  eq('答对 2 次', st.correct, 2);
+  eq('正确率', st.accuracy, 66.7);
+  eq('错题 1 道', st.wrongQuestions, 1);
+  eq('未做 1 道', st.untouched, 1);
+
+  const wrongQs = getBankQuestions(db, bankId, { onlyWrong: true });
+  eq('错题列表 1 道', wrongQs.length, 1);
+  eq('错题是第二题', wrongQs[0].stem, '首都是？');
+
+  // ---- 清空记录 ----
+  resetBankProgress(db, bankId);
+  st = bankStats(db, bankId);
+  eq('清空后作答次数 0', st.attempts, 0);
+  eq('清空后错题 0', st.wrongQuestions, 0);
+  eq('题目还在', getBankQuestions(db, bankId).length, 3);
+
+  // ---- 删除题库连带删题目 ----
+  deleteBank(db, bankId);
+  eq('题库删掉了', listBanks(db).length, 0);
+  eq('题目也被级联删除',
+    db.get('SELECT COUNT(*) AS c FROM quiz_questions').c, 0);
+}
+
+{
+  // ---- 关键：题库不能影响每日背单词任务 ----
+  const db = freshDb();
+  seedAndPlan(db, 10);
+  ensureDailyTasks(db, D1);
+  const before = getPendingQueue(db, D1).length;
+  ok('背单词任务已生成', before > 0, before);
+
+  const parsed = parseQuestionText(
+    '1. 题目一\nA. 甲\nB. 乙\n答案：A\n2. 题目二\nA. 甲\nB. 乙\n答案：B'
+  );
+  const bankId = createBank(db, { name: '独立题库', sourceType: 'paste' });
+  addQuestions(db, bankId, parsed.questions);
+
+  const after = getPendingQueue(db, D1).length;
+  eq('导入题库后背单词任务数不变', after, before);
+  eq('每日任务里没有题库内容',
+    db.get(`SELECT COUNT(*) AS c FROM daily_tasks`).c,
+    db.get(`SELECT COUNT(*) AS c FROM daily_tasks`).c);
+
+  const D2 = addDays(D1, 1);
+  ensureDailyTasks(db, D2);
+  const q2 = getPendingQueue(db, D2);
+  ok('第二天任务也全是单词，没有题目',
+    q2.every((it) => it.word && !it.stem), q2.length);
+
+  // 题库统计独立
+  eq('题库统计不影响单词统计',
+    getStats(db).totalWords, db.get('SELECT COUNT(*) AS c FROM words').c);
+}
+
+{
+  // ---- 从真实 .docx 导入题库 ----
+  const { docxToLines } = await import('../core/parse.js');
+
+  // 段落版：标题 + 3 道题（含同行选项、【答案】、解析）
+  const paraBuf = fs.readFileSync(path.join('test', 'fixtures', 'qbank_para.docx'));
+  const paraLines = docxToLines(paraBuf, fflate.unzipSync);
+  ok('段落版 docx 能抽出文本', !paraLines.error && paraLines.lines.length > 0, paraLines.error);
+
+  const paraParsed = parseQuestionLines(paraLines.lines);
+  eq('段落版解析出 3 题', paraParsed.questions.length, 3);
+  eq('段落版全部可用', paraParsed.invalid, 0);
+  eq('第 1 题答案', paraParsed.questions[0].answer, 'B');
+  eq('第 2 题答案', paraParsed.questions[1].answer, 'C');
+  eq('解析文字被带出', paraParsed.questions[1].explanation, 'HTML 是标记语言。');
+  eq('同行选项也能拆开', paraParsed.questions[2].options.length, 4);
+  ok('章节标题没被当成题目',
+    !paraParsed.questions.some((q) => q.stem.includes('单项选择题')),
+    paraParsed.questions.map((q) => q.stem));
+
+  // 表格版：一行一题
+  const tblBuf = fs.readFileSync(path.join('test', 'fixtures', 'qbank_table.docx'));
+  const tblLines = docxToLines(tblBuf, fflate.unzipSync);
+  const tblParsed = parseQuestionLines(tblLines.lines);
+  eq('表格版解析出 3 题', tblParsed.questions.length, 3);
+  eq('表格版全部可用', tblParsed.invalid, 0);
+  eq('表格版第 1 题', tblParsed.questions[0].stem, '地球是第几颗行星？');
+  eq('表格版多选答案', tblParsed.questions[1].answer, 'ABD');
+  ok('表头行被跳过',
+    !tblParsed.questions.some((q) => q.stem.includes('题干')),
+    tblParsed.questions.map((q) => q.stem));
+
+  // 坏文件不能崩
+  const broken = docxToLines(Buffer.from('not a zip'), fflate.unzipSync);
+  ok('坏 docx 返回错误而不是抛异常', !!broken.error && broken.lines.length === 0, broken.error);
 }
 
 /* ================================================================

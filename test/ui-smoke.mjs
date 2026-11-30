@@ -219,6 +219,10 @@ const results = [];
 function ok(name, cond, extra = '') {
   results.push({ name, pass: !!cond, extra: cond ? '' : extra });
 }
+function eq(name, actual, expected) {
+  const pass = JSON.stringify(actual) === JSON.stringify(expected);
+  ok(name, pass, `expected=${JSON.stringify(expected)} actual=${JSON.stringify(actual)}`);
+}
 
 const t0 = Date.now();
 await import('../web/app.js');
@@ -415,6 +419,87 @@ if (APP) {
       `SELECT COUNT(*) AS c FROM daily_tasks WHERE kind='reinforce'`).c;
     ok('答错后进入强化队列', afterCount > beforeCount, `${beforeCount} -> ${afterCount}`);
   }
+
+  /* ==============================================================
+   *  题库：导入 -> 练习 -> 与背单词互不影响
+   * ============================================================== */
+  APP.S.session = null;
+
+  APP.navigate('bank');
+  const bankEmpty = screen.textContent || '';
+  ok('题库页初始为空', /还没有题库/.test(bankEmpty), bankEmpty.slice(0, 120));
+  ok('题库页有导入入口', !!findBtn(screen, '导入题库'));
+
+  findBtn(screen, '导入题库').click();
+  await new Promise((r) => setTimeout(r, 80));
+
+  const bankTa = descendants(modalRoot).find((n) => n.tagName === 'TEXTAREA');
+  ok('题库导入弹窗有粘贴框', !!bankTa);
+
+  bankTa.value = [
+    '1. 中国最长的河流是？',
+    'A. 黄河',
+    'B. 长江',
+    'C. 珠江',
+    'D. 黑龙江',
+    '答案：B',
+    '2. 首都是？A.北京 B.上海 C.广州 D.深圳',
+    '答案：A',
+  ].join('\n');
+
+  findBtn(modalRoot, '解析').click();
+  await new Promise((r) => setTimeout(r, 150));
+
+  const previewTxt = modalRoot.textContent || '';
+  ok('弹出题库预览', /导入预览/.test(previewTxt), previewTxt.slice(0, 120));
+  ok('识别到 2 题', /可用 2 题/.test(previewTxt), previewTxt.slice(0, 200));
+
+  const doImport = findBtn(modalRoot, '导入 2 题');
+  ok('有导入按钮', !!doImport);
+  doImport.click();
+  await new Promise((r) => setTimeout(r, 200));
+
+  const bankCount = APP.S.db.get('SELECT COUNT(*) AS c FROM quiz_banks').c;
+  const qCount = APP.S.db.get('SELECT COUNT(*) AS c FROM quiz_questions').c;
+  eq('题库已创建', bankCount, 1);
+  eq('题目已入库', qCount, 2);
+
+  // 题库不能影响每日任务
+  const tasksNow = APP.S.db.get('SELECT COUNT(*) AS c FROM daily_tasks').c;
+  const wordsNow = APP.S.db.get('SELECT COUNT(*) AS c FROM words').c;
+  eq('题库不影响单词数', wordsNow, 6);
+
+  APP.navigate('bank');
+  const bankListTxt = screen.textContent || '';
+  ok('题库列表显示题目数', /题目/.test(bankListTxt), bankListTxt.slice(0, 150));
+  ok('有开始练习按钮', !!findBtn(screen, '开始练习'));
+
+  findBtn(screen, '开始练习').click();
+  await new Promise((r) => setTimeout(r, 150));
+
+  const practiceTxt = screen.textContent || '';
+  ok('进入练习界面', /单选题|多选题/.test(practiceTxt), practiceTxt.slice(0, 150));
+  ok('显示题干', /河流|首都/.test(practiceTxt), practiceTxt.slice(0, 200));
+
+  const bankOpts = descendants(screen).filter((n) => n.classList.contains('opt'));
+  eq('显示 4 个选项', bankOpts.length, 4);
+
+  // 选正确答案（第 1 题答案是 B）
+  const q1 = APP.S.bankSession.questions[0];
+  const correctIdx = q1.options.findIndex((o) => o.k === q1.answer);
+  bankOpts[correctIdx].click();
+  await new Promise((r) => setTimeout(r, 120));
+
+  const fbTxt = screen.textContent || '';
+  ok('答完显示反馈', /回答正确|答错了/.test(fbTxt), fbTxt.slice(0, 150));
+
+  const bankRec = APP.S.db.get('SELECT COUNT(*) AS c FROM quiz_records').c;
+  eq('练习记录已写入', bankRec, 1);
+
+  const dailyRecords = APP.S.db.get('SELECT COUNT(*) AS c FROM learning_records').c;
+  ok('题库作答不写入单词学习记录', dailyRecords < 10, dailyRecords);
+  ok('题库不影响每日任务数',
+    APP.S.db.get('SELECT COUNT(*) AS c FROM daily_tasks').c === tasksNow, '变了');
 }
 
 /* ================================================================

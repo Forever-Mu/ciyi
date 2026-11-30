@@ -89,8 +89,11 @@ def main():
     for r in required:
         check("assets 含 %s" % r.replace("assets/", ""), r in names)
 
-    core_js = [n for n in assets if n.startswith("assets/core/")]
-    check("core/ 全部打包（12 个 js）", len(core_js) == 12, len(core_js))
+    PROJECT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    src_core = sorted(f for f in os.listdir(os.path.join(PROJECT, "core")) if f.endswith(".js"))
+    core_js = sorted(n.split("/")[-1] for n in assets if n.startswith("assets/core/"))
+    check("core/ 全部打包（%d 个 js）" % len(src_core), core_js == src_core,
+          "缺: %s 多: %s" % (set(src_core) - set(core_js), set(core_js) - set(src_core)))
 
     # 不该打包进去的
     leaked = [n for n in assets if n.startswith(("assets/test/", "assets/android/",
