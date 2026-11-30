@@ -57,7 +57,7 @@ const ROUTES = {
   bank: { title: '题库', sub: () => '选择题练习 · 不计入每日任务' },
   library: { title: '词库', sub: () => '' },
   stats: { title: '统计', sub: () => '真实数据，实时计算' },
-  settings: { title: '设置', sub: () => 'v1.2.0' },
+  settings: { title: '设置', sub: () => 'v1.2.1' },
   plan: { title: '学习计划', sub: () => '定好节奏，之后每天自动安排' },
   check: { title: '翻译核对报告', sub: () => '' },
   import: { title: '导入单词', sub: () => '' },
@@ -2121,7 +2121,7 @@ function screenSettings() {
     h('div', { class: 'card' },
       h('div', { class: 'card-head' }, h('h3', { text: '关于' })),
       h('div', { class: 'card-body stack', style: 'gap:8px' },
-        h('div', { class: 'hint-text', text: '词忆 v1.2.0 · 纯本地离线背单词' }),
+        h('div', { class: 'hint-text', text: '词忆 v1.2.1 · 纯本地离线背单词' }),
         h('div', { class: 'hint-text', text: '词典数据来源：ECDICT（MIT 开源英汉词典）' }),
         h('div', { class: 'hint-text', text: '在线补充：dictionaryapi.dev' })))
   );

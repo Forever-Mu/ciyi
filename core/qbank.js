@@ -149,8 +149,9 @@ export function splitInlineOptions(line) {
     if (marks[i].k !== String.fromCharCode(65 + i)) return null;
   }
 
+  // 允许题干为空：整行就是选项的情况很常见
+  //   A.源IP 地址    B.目的IP 地址    C.源MAC 地址    D.目的MAC 地址
   const stem = text.slice(0, marks[0].start).trim();
-  if (!stem) return null;
 
   const options = [];
   for (let i = 0; i < marks.length; i++) {
@@ -224,6 +225,19 @@ export function finalizeQuestion(q) {
   q.stem = String(q.stem || '').trim();
   if (!q.stem) issues.push('题干为空');
 
+  // 题干里的（B）在国内试卷里就是答案标记，常见两种写法：
+  //   可以根据数据包的（B）进行路由选择
+  //   网络层的PDU 是（B）。
+  // 只在还没有答案时才取，避免覆盖真正的「答案：X」行。
+  if (!q.answer) {
+    const paren = q.stem.match(/[（(]\s*([A-F])\s*[)）]/);
+    if (paren) {
+      q.answer = paren[1];
+      // 替换成空括号，题目读起来才自然
+      q.stem = q.stem.replace(paren[0], '（  ）');
+    }
+  }
+
   // 选项去重（同一字母只留第一个）
   const seen = new Set();
   q.options = (q.options || []).filter((o) => {
@@ -286,28 +300,24 @@ export function parseQuestionLines(rawLines) {
 
     // 一行最多重处理 3 次（答案后面可能还跟着正文）
     for (let pass = 0; pass < 3; pass++) {
+      // 整行就是选项的情况（A.x B.y C.z D.w），不要先去抽答案，
+      // 否则选项文字里出现「答案」两个字会被误当成答案行
+      const startsWithOption = /^[A-F]\s*[.、)．:：]/.test(line);
 
-      // 1) 选项行
-      const opt = matchOption(line);
-      if (opt) {
-        if (!cur) cur = newQuestion('');
-        cur.options.push(opt);
-        cur.raw.push(line);
-        break;
+      // 1) 答案（题目 + 同行答案，如 "... D.深圳 答案：A"）
+      if (!startsWithOption) {
+        const ans = extractAnswer(line);
+        if (ans) {
+          if (!cur) cur = newQuestion('');
+          if (!cur.answer) cur.answer = ans.letters;
+          cur.raw.push(line);
+          if (!ans.rest) { break; }
+          line = ans.rest;          // 答案后面还有内容，继续处理
+          continue;
+        }
       }
 
-      // 2) 答案
-      const ans = extractAnswer(line);
-      if (ans) {
-        if (!cur) cur = newQuestion('');
-        if (!cur.answer) cur.answer = ans.letters;
-        cur.raw.push(line);
-        if (!ans.rest) { break; }
-        line = ans.rest;          // 答案后面还有内容，继续处理
-        continue;
-      }
-
-      // 3) 解析
+      // 2) 解析
       const exp = matchExplanation(line);
       if (exp !== null) {
         if (!cur) cur = newQuestion('');
@@ -316,25 +326,39 @@ export function parseQuestionLines(rawLines) {
         break;
       }
 
-      // 4) 一行多个内联选项
+      // 3) 一行里多个内联选项
+      //    必须排在单选项判断之前，否则 "A.源IP B.目的IP C.x D.y"
+      //    会被整行吞成一个选项 A
       const inline = splitInlineOptions(line);
       if (inline) {
-        // 题干里可能还带着序号，剥掉
-        const qsInline = matchQuestionStart(inline.stem);
-        const stemText = qsInline ? qsInline.stem : inline.stem;
-        const stemNum = qsInline ? qsInline.num : 0;
+        if (inline.stem) {
+          const qsInline = matchQuestionStart(inline.stem);
+          const stemText = qsInline ? qsInline.stem : inline.stem;
+          const stemNum = qsInline ? qsInline.num : 0;
 
-        if (!cur || isComplete(cur)) {
-          flush();
-          cur = newQuestion(stemText);
-          cur.num = stemNum;
-        } else if (!cur.stem) {
-          cur.stem = stemText;
-          if (stemNum) cur.num = stemNum;
-        } else {
-          cur.stem += ' ' + inline.stem;
+          if (!cur || isComplete(cur)) {
+            flush();
+            cur = newQuestion(stemText);
+            cur.num = stemNum;
+          } else if (!cur.stem) {
+            cur.stem = stemText;
+            if (stemNum) cur.num = stemNum;
+          } else {
+            cur.stem += ' ' + inline.stem;
+          }
+        } else if (!cur) {
+          cur = newQuestion('');
         }
         for (const o of inline.options) cur.options.push(o);
+        cur.raw.push(line);
+        break;
+      }
+
+      // 4) 单个选项行
+      const opt = matchOption(line);
+      if (opt) {
+        if (!cur) cur = newQuestion('');
+        cur.options.push(opt);
         cur.raw.push(line);
         break;
       }

@@ -18,8 +18,8 @@ targets:
         PRODUCT_NAME: CiYi
         PRODUCT_BUNDLE_IDENTIFIER: com.wordmemory.app
         INFOPLIST_FILE: Resources/Info.plist
-        MARKETING_VERSION: "1.2.0"
-        CURRENT_PROJECT_VERSION: "6"
+        MARKETING_VERSION: "1.2.1"
+        CURRENT_PROJECT_VERSION: "7"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: "NO"

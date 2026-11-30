@@ -1669,6 +1669,43 @@ section('23. 题库入库与练习');
   ok('坏 docx 返回错误而不是抛异常', !!broken.error && broken.lines.length === 0, broken.error);
 }
 
+{
+  // ---- 题干括号里是答案 + 整行都是选项（真实试卷常见）----
+  const text =
+    '1、三层交换机在转发数据时，可以根据数据包的（B）进行路由的选择和转发。\n' +
+    'A.源IP 地址    B.目的IP 地址    C.源MAC 地址    D.目的MAC 地址\n' +
+    '2、在OSI/RM 中，网络层的PDU 是（B）。\n' +
+    'A.比特序列  B.分组  C.帧  D.报文';
+
+  const r = parseQuestionText(text);
+  eq('括号答案格式：题数', r.questions.length, 2);
+  eq('括号答案格式：全部可用', r.invalid, 0);
+
+  const q1 = r.questions[0];
+  eq('从题干括号里取出答案', q1.answer, 'B');
+  eq('整行选项被拆成 4 个', q1.options.length, 4);
+  eq('第一个选项内容', q1.options[0].t, '源IP 地址');
+  eq('第四个选项内容', q1.options[3].t, '目的MAC 地址');
+  ok('题干里的括号被替换成空白', q1.stem.includes('（  ）'), q1.stem);
+  ok('题干里不再残留答案字母', !/[（(]\s*B\s*[)）]/.test(q1.stem), q1.stem);
+
+  eq('第二题答案', r.questions[1].answer, 'B');
+  eq('第二题选项数', r.questions[1].options.length, 4);
+
+  // 纯选项行（没有题干）也要能拆
+  const pureOpts = splitInlineOptions('A.甲    B.乙    C.丙    D.丁');
+  ok('纯选项行能被拆开', pureOpts && pureOpts.options.length === 4, pureOpts && pureOpts.options.length);
+  eq('纯选项行题干为空', pureOpts.stem, '');
+
+  // 题干已有「答案：X」时，不要被括号里的字母覆盖
+  const both = parseQuestionText('1. 题目（A）\nA. 甲\nB. 乙\n答案：B');
+  eq('已有答案时以「答案：」为准', both.questions[0].answer, 'B');
+
+  // 空括号是填空占位，不能当成答案
+  const blank = parseQuestionText('1. 题目（  ）\nA. 甲\nB. 乙\n答案：A');
+  eq('空括号不当答案', blank.questions[0].answer, 'A');
+}
+
 /* ================================================================
  *  汇总
  * ================================================================ */
