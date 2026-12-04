@@ -14,6 +14,11 @@ import {
   deleteBank, getBankQuestions, recordQuizAnswer, bankStats, questionStats, resetBankProgress,
 } from '../core/qbank.js';
 import {
+  createReviewPlan, getActiveReviewPlan as getActiveReviewPlan2, ensureReviewDay,
+  getReviewQueue, recordReviewAnswer, reviewPlanStats, estimateReviewPlan,
+  cancelReviewPlan, parseListIds, countCandidateWords,
+} from '../core/reviewplan.js';
+import {
   buildImportPreview, commitImport, checkWords, applyCheckDecision,
   recordAnswer, getHomeData, searchWords, getStats, listWordLists,
   deleteWordList, deleteWord, updateWord, repairNumberedWords,
@@ -42,6 +47,7 @@ const S = {
   settings: {},
   session: null,        // { kind, queueIds:[], current:{q,item}, answered, stats }
   bankSession: null,    // 题库练习会话（与背单词会话互不干扰）
+  reviewSession: null,  // 手动复习会话
   checkResult: null,
   importRows: null,
   libraryFilter: { q: '', state: 'all', offset: 0 },
@@ -55,9 +61,10 @@ const ROUTES = {
   home: { title: '今日', sub: () => S.date },
   study: { title: '学习', sub: () => '新词与复习' },
   bank: { title: '题库', sub: () => '选择题练习 · 不计入每日任务' },
+  reviewplan: { title: '复习计划', sub: () => '自己定节奏 · 随机抽词' },
   library: { title: '词库', sub: () => '' },
   stats: { title: '统计', sub: () => '真实数据，实时计算' },
-  settings: { title: '设置', sub: () => 'v1.2.1' },
+  settings: { title: '设置', sub: () => 'v1.3.0' },
   plan: { title: '学习计划', sub: () => '定好节奏，之后每天自动安排' },
   check: { title: '翻译核对报告', sub: () => '' },
   import: { title: '导入单词', sub: () => '' },
@@ -354,6 +361,7 @@ function render() {
     home: screenHome,
     study: screenStudy,
     bank: screenBank,
+    reviewplan: screenReviewPlan,
     library: screenLibrary,
     stats: screenStats,
     settings: screenSettings,
@@ -448,6 +456,33 @@ function screenHome() {
             }, '调整'))))
     : null;
 
+  // ---- 手动复习计划卡片 ----
+  const rvPlan = getActiveReviewPlan2(S.db);
+  let reviewCard = null;
+  if (rvPlan) {
+    const rvDay = ensureReviewDay(S.db, S.date);
+    const rvSt = reviewPlanStats(S.db, rvPlan.id);
+    reviewCard = h('div', { class: 'card' },
+      h('div', { class: 'card-head' },
+        h('h3', { text: '复习计划' }),
+        h('span', { class: 'hint', text: `第 ${rvDay.dayIndex} 天 / 共 ${rvPlan.days} 天` })),
+      h('div', { class: 'card-body stack' },
+        h('div', { class: 'row', style: 'margin-bottom:6px' },
+          h('span', { class: 'tiny muted', text: '已复习' }),
+          h('span', { class: 'spacer' }),
+          h('span', { class: 'tiny muted', text: `${rvSt.done} / ${rvSt.total} 词` })),
+        h('div', { class: 'progress' }, h('i', { style: `width:${Math.min(100, rvSt.progress)}%` })),
+        h('div', { class: 'row-wrap', style: 'gap:8px;margin-top:2px' },
+          h('span', { class: 'badge info', text: `每天 ${rvPlan.words_per_day} 词` }),
+          h('span', { class: 'badge', text: `正确率 ${rvSt.accuracy}%` }),
+          h('span', { class: 'spacer' }),
+          h('button', { class: 'btn btn-sm btn-ghost', onclick: () => navigate('reviewplan') }, '调整')),
+        rvDay.pending > 0
+          ? h('button', { class: 'btn btn-block', onclick: () => startReviewSession() },
+              icon('check'), `开始复习（${rvDay.pending}）`)
+          : h('div', { class: 'hint-text', text: '今天的复习已完成' })));
+  }
+
   const card = h('div', { class: 'card' },
     h('div', { class: 'card-head' },
       h('h3', { text: '今日学习' }),
@@ -507,6 +542,7 @@ function screenHome() {
     actions,
     allDone ? h('div', { class: 'notice info' }, icon('check', 16),
       h('div', { text: '今天的任务都完成了，做得好。' })) : null,
+    reviewCard,
     overview,
     pendingCheck > 0
       ? h('div', { class: 'card' },
@@ -1102,6 +1138,9 @@ function screenStudy() {
   if (!S.session) {
     const d = summarizeDay(S.db, S.date);
     const pending = getPendingQueue(S.db, S.date);
+    const rvPlan = getActiveReviewPlan2(S.db);
+    const rvDay = rvPlan ? ensureReviewDay(S.db, S.date) : null;
+
     return h('div', { class: 'stack' },
       h('div', { class: 'empty' }, icon('book'),
         h('div', { class: 't', text: '准备好了就开始' }),
@@ -1115,7 +1154,20 @@ function screenStudy() {
         class: 'btn btn-block',
         disabled: d.reviewLeft === 0,
         onclick: () => startSession('review'),
-      }, icon('refresh'), `旧词复习（${d.reviewLeft}）`));
+      }, icon('refresh'), `旧词复习（${d.reviewLeft}）`),
+      // 手动复习计划
+      rvPlan
+        ? h('button', {
+            class: 'btn btn-block',
+            disabled: !rvDay || rvDay.pending === 0,
+            onclick: () => startReviewSession(),
+          }, icon('check'), rvDay && rvDay.pending > 0
+              ? `手动复习（${rvDay.pending}）`
+              : '手动复习 · 今天已完成')
+        : h('button', {
+            class: 'btn btn-outline btn-block',
+            onclick: () => navigate('reviewplan'),
+          }, icon('check'), '制定复习计划'));
   }
   return renderSession();
 }
@@ -1838,6 +1890,308 @@ function resetBankConfirm(bank) {
 }
 
 /* ================================================================
+ *  手动复习计划（自己定每天词数 / 天数 / 词库，随机抽词）
+ * ================================================================ */
+
+function screenReviewPlan() {
+  if (S.reviewSession) return renderReviewSession();
+
+  const plan = getActiveReviewPlan2(S.db);
+  const lists = listWordLists(S.db);
+  const wrap = h('div', { class: 'stack' });
+
+  if (plan) {
+    const st = reviewPlanStats(S.db, plan.id);
+    const day = ensureReviewDay(S.db, S.date);
+    wrap.appendChild(h('div', { class: 'card' },
+      h('div', { class: 'card-head' },
+        h('h3', { text: '复习进行中' }),
+        h('span', { class: 'hint', text: `第 ${day.dayIndex} 天 / 共 ${plan.days} 天` })),
+      h('div', { class: 'card-body stack' },
+        h('div', { class: 'stat-grid three' },
+          h('div', { class: 'stat' },
+            h('div', { class: 'k', text: '今日待复习' }), h('div', { class: 'v', text: String(day.pending) })),
+          h('div', { class: 'stat info' },
+            h('div', { class: 'k', text: '已复习' }), h('div', { class: 'v', text: String(st.done) })),
+          h('div', { class: 'stat ' + (st.accuracy >= 80 ? 'ok' : st.accuracy >= 60 ? 'warn' : 'bad') },
+            h('div', { class: 'k', text: '正确率' }), h('div', { class: 'v', text: String(st.accuracy) }))),
+        h('div', { class: 'progress' },
+          h('i', { style: `width:${Math.min(100, st.progress)}%` })),
+        h('div', { class: 'hint-text',
+          text: `候选 ${st.candidates} 词 · 每天 ${plan.words_per_day} 词 · 已完成 ${st.done}/${st.total}` }),
+        day.pending > 0
+          ? h('button', { class: 'btn btn-primary btn-block', onclick: () => startReviewSession() },
+              icon('play'), `开始今日复习（${day.pending}）`)
+          : h('div', { class: 'notice info' }, icon('info', 16),
+              h('div', { text: day.pending === 0 && day.total > 0 ? '今天的复习已完成' : '今天没有分配到词，明天再来' })),
+        h('div', { class: 'btn-row' },
+          h('button', { class: 'btn btn-sm', onclick: () => navigate('library') }, '查看词库'),
+          h('button', {
+            class: 'btn btn-sm btn-danger',
+            onclick: async () => {
+              const ok = await confirmDialog({
+                title: '结束复习计划？',
+                message: '当前计划会被结束，已完成的复习记录保留。',
+                detail: '之后可以重新制定新计划。',
+                confirmText: '结束计划',
+                danger: true,
+              });
+              if (!ok) return;
+              cancelReviewPlan(S.db, S.date);
+              scheduleSave();
+              toast('复习计划已结束', 'ok');
+              render();
+            },
+          }, '结束计划')))));
+    return wrap;
+  }
+
+  // ---- 没有进行中的计划：制定 ----
+  const settings = getSettings(S.db);
+  let perDay = parseInt(settings.review_per_day || '50', 10) || 50;
+  let days = parseInt(settings.review_days || '7', 10) || 7;
+  const selected = new Set(lists.map((l) => l.id));   // 默认全选
+
+  const preview = h('div', { class: 'card' });
+  function renderPreview() {
+    const est = estimateReviewPlan(S.db, {
+      days, wordsPerDay: perDay,
+      listIds: selected.size === lists.length ? [] : [...selected],
+    });
+    preview.innerHTML = '';
+    preview.appendChild(h('div', { class: 'card-head' }, h('h3', { text: '预计' })));
+    const body = h('div', { class: 'card-body stack' },
+      h('div', { class: 'stat-grid three' },
+        h('div', { class: 'stat' }, h('div', { class: 'k', text: '可抽词数' }), h('div', { class: 'v', text: String(est.candidates) })),
+        h('div', { class: 'stat info' }, h('div', { class: 'k', text: '计划容量' }), h('div', { class: 'v', text: String(est.capacity) })),
+        h('div', { class: 'stat ok' }, h('div', { class: 'k', text: '实际覆盖' }), h('div', { class: 'v', text: String(est.covered) }))));
+
+    if (est.candidates === 0) {
+      body.appendChild(h('div', { class: 'notice warn' }, icon('alert', 16),
+        h('div', { text: '选中的词库里没有可复习的词（需要先导入并有中文释义）。' })));
+    } else if (est.shortage > 0) {
+      body.appendChild(h('div', { class: 'notice warn' }, icon('alert', 16),
+        h('div', { text: `词不够：按每天 ${est.perDay} 词 × ${est.days} 天需要 ${est.capacity} 词，实际只有 ${est.candidates} 词。` +
+          `大概 ${est.effectiveDays} 天就能复习完。` })));
+    } else {
+      body.appendChild(h('div', { class: 'notice info' }, icon('info', 16),
+        h('div', { text: `${est.days} 天复习 ${est.covered} 词，每天随机抽 ${est.perDay} 词，保证不重复。` })));
+    }
+    preview.appendChild(body);
+  }
+
+  const perInput = h('input', {
+    class: 'input', type: 'number', min: '1', max: '500', value: String(perDay),
+    oninput: () => {
+      perDay = Math.max(1, Math.min(500, parseInt(perInput.value, 10) || 1));
+      renderPreview();
+    },
+  });
+  const dayInput = h('input', {
+    class: 'input', type: 'number', min: '1', max: '365', value: String(days),
+    oninput: () => {
+      days = Math.max(1, Math.min(365, parseInt(dayInput.value, 10) || 1));
+      renderPreview();
+    },
+  });
+
+  const listBox = h('div', { class: 'stack', style: 'gap:8px' });
+  if (!lists.length) {
+    listBox.appendChild(h('div', { class: 'hint-text', text: '还没有词库，先去导入单词。' }));
+  }
+  for (const l of lists) {
+    const cb = h('input', { type: 'checkbox' });
+    cb.checked = selected.has(l.id);
+    cb.addEventListener('change', () => {
+      if (cb.checked) selected.add(l.id); else selected.delete(l.id);
+      renderPreview();
+    });
+    listBox.appendChild(h('label', { class: 'row top', style: 'cursor:pointer' },
+      cb,
+      h('div', {},
+        h('div', { style: 'font-size:14px;font-weight:600', text: l.name }),
+        h('div', { class: 'hint-text', style: 'margin-top:2px', text: `${l.actual_count} 个单词` }))));
+  }
+
+  renderPreview();
+
+  wrap.appendChild(h('div', { class: 'card' },
+    h('div', { class: 'card-head' }, h('h3', { text: '制定复习计划' })),
+    h('div', { class: 'card-body stack' },
+      h('div', { class: 'field' },
+        h('label', { text: '每天复习多少词' }), perInput),
+      h('div', { class: 'field' },
+        h('label', { text: '复习多少天' }), dayInput),
+      h('div', { class: 'field' },
+        h('label', { text: '复习哪些词库' }), listBox,
+        h('div', { class: 'hint-text', text: '勾选的词库会合并成候选池，单词从里面随机抽。' })))));
+
+  wrap.appendChild(preview);
+
+  wrap.appendChild(h('button', {
+    class: 'btn btn-primary btn-block',
+    disabled: selected.size === 0,
+    onclick: () => {
+      const listIds = selected.size === lists.length ? [] : [...selected];
+      const res = createReviewPlan(S.db, {
+        days, wordsPerDay: perDay, listIds, date: S.date,
+      });
+      setSetting(S.db, 'review_per_day', perDay);
+      setSetting(S.db, 'review_days', days);
+      S.settings = getSettings(S.db);
+      ensureReviewDay(S.db, S.date);
+      scheduleSave();
+      toast(`复习计划已开始：每天 ${res.wordsPerDay} 词，共 ${res.days} 天`, 'ok', 2800);
+      render();
+    },
+  }, icon('play'), '开始复习计划'));
+
+  wrap.appendChild(h('div', { class: 'hint-text',
+    text: '这是独立的手动复习，不影响自动间隔重复，也不占用每日新词名额。' }));
+
+  return wrap;
+}
+
+function startReviewSession() {
+  ensureReviewDay(S.db, S.date);
+  const queue = getReviewQueue(S.db, S.date);
+  if (!queue.length) { toast('今天没有待复习的词', 'info'); return; }
+  S.reviewSession = {
+    planId: getActiveReviewPlan2(S.db).id,
+    queue,
+    index: 0,
+    current: null,
+    answered: false,
+    lastCorrect: false,
+    stats: { done: 0, correct: 0 },
+  };
+  nextReviewQuestion();
+  navigate('reviewplan');
+}
+
+function nextReviewQuestion() {
+  const s = S.reviewSession;
+  if (!s) return;
+
+  // 每次都从数据库重新取，答过的就不在队列里了
+  s.queue = getReviewQueue(S.db, S.date);
+  if (!s.queue.length) {
+    s.current = null;
+    s.answered = false;
+    render();
+    return;
+  }
+
+  const item = s.queue[0];
+  const pool = S.db.all(
+    `SELECT w.* FROM words w WHERE w.id <> ? ORDER BY RANDOM() LIMIT 60`, [item.word_id]
+  );
+  const types = activeTypes(
+    S.settings.spelling_enabled !== '0',
+    S.settings.question_types || 'en2cn,cn2en,spell,en2def'
+  );
+  const q = buildQuestion(item, [item, ...pool], { types, rng: makeRng(Date.now() + item.word_id) });
+
+  s.current = { item, q };
+  s.answered = false;
+  s.lastCorrect = false;
+  render();
+}
+
+function renderReviewSession() {
+  const s = S.reviewSession;
+  const plan = getActiveReviewPlan2(S.db);
+  const day = ensureReviewDay(S.db, S.date);
+
+  if (!s.current) {
+    const acc = s.stats.done ? Math.round((s.stats.correct / s.stats.done) * 100) : 0;
+    return h('div', { class: 'stack' },
+      h('div', { class: 'empty' }, icon('check'),
+        h('div', { class: 't', text: '今天的复习做完了' }),
+        h('div', { class: 's', text: `本轮 ${s.stats.done} 题，答对 ${s.stats.correct} 题（${acc}%）` })),
+      h('button', { class: 'btn btn-primary btn-block', onclick: () => { S.reviewSession = null; render(); } },
+        '返回复习计划'));
+  }
+
+  const { q, item } = s.current;
+  const wrap = h('div', { class: 'study-wrap' });
+
+  wrap.appendChild(h('div', { class: 'row' },
+    h('button', { class: 'icon-btn', onclick: () => { S.reviewSession = null; navigate('reviewplan'); } }, icon('back')),
+    h('div', { class: 'progress' },
+      h('i', { style: `width:${day.total ? Math.round((day.done / day.total) * 100) : 0}%` })),
+    h('span', { class: 'tiny muted nowrap', text: `${day.done}/${day.total}` })));
+
+  wrap.appendChild(h('div', { class: 'qcard' },
+    h('div', { class: 'qkind', text: QTYPE[q.type] + ' · 手动复习' }),
+    h('div', { class: 'qmain' + (q.promptKind === 'cn' ? ' cn' : ''), text: q.prompt }),
+    q.promptSub ? h('div', { class: 'qsub', text: q.promptSub }) : null,
+    q.hint ? h('div', { class: 'tiny muted', text: q.hint }) : null));
+
+  if (!s.answered) {
+    if (q.type === 'spell') {
+      const input = h('input', {
+        class: 'input spell-input', type: 'text', autocomplete: 'off',
+        autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false',
+        placeholder: '输入英文单词',
+      });
+      const submit = () => {
+        if (!input.value.trim()) { toast('请输入答案', 'warn'); return; }
+        answerReview(input.value);
+      };
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+      wrap.appendChild(h('div', { class: 'stack' }, input,
+        h('button', { class: 'btn btn-primary btn-block', onclick: submit }, '提交')));
+      setTimeout(() => input.focus(), 60);
+    } else {
+      q.options.forEach((opt, i) => {
+        wrap.appendChild(h('button', {
+          class: 'opt',
+          onclick: () => answerReview(i),
+        }, h('span', { class: 'idx', text: String.fromCharCode(65 + i) }),
+           h('span', { text: opt })));
+      });
+    }
+  } else {
+    const ok = s.lastCorrect;
+    wrap.appendChild(h('div', { class: 'feedback ' + (ok ? 'ok' : 'bad') },
+      h('div', { class: 'fhead' }, icon(ok ? 'check' : 'alert', 18),
+        h('span', { text: ok ? '回答正确' : '答错了' })),
+      h('div', { class: 'word', text: item.display_word || item.word }),
+      h('div', { class: 'ipa',
+        text: [item.uk_ipa, item.us_ipa].filter(Boolean).join('  ') || '（无音标）' }),
+      h('div', { class: 'cn', text: item.confirmed_translation || item.original_translation || '—' }),
+      item.english_example ? h('div', { class: 'ex', text: item.english_example }) : null));
+
+    wrap.appendChild(h('button', {
+      class: 'btn btn-primary btn-block',
+      onclick: () => { nextReviewQuestion(); },
+    }, '继续'));
+  }
+
+  return wrap;
+}
+
+function answerReview(response) {
+  const s = S.reviewSession;
+  if (!s || s.answered) return;
+  const { q, item } = s.current;
+  const g = gradeAnswer(q, response);
+
+  recordReviewAnswer(S.db, {
+    taskId: item.task_id, wordId: item.word_id, planId: s.planId,
+    isCorrect: g.correct, date: S.date,
+  });
+  scheduleSave();
+
+  s.answered = true;
+  s.lastCorrect = g.correct;
+  s.stats.done++;
+  if (g.correct) s.stats.correct++;
+  render();
+}
+
+/* ================================================================
  *  统计
  * ================================================================ */
 function screenStats() {
@@ -2078,10 +2432,15 @@ function screenSettings() {
             h('div', { style: 'font-size:14px;font-weight:600', text: '拼写模式' }),
             h('div', { class: 'hint-text', style: 'margin-top:2px',
               text: '开启后会出「看中文拼英文」的题，关闭则只做选择题。' }))),
-        h('button', {
-          class: 'btn btn-block',
-          onclick: () => navigate('plan'),
-        }, icon('play'), plan ? '查看 / 调整学习计划' : '制定学习计划'))),
+        h('div', { class: 'btn-row' },
+          h('button', {
+            class: 'btn',
+            onclick: () => navigate('plan'),
+          }, icon('play'), plan ? '学习计划' : '制定学习计划'),
+          h('button', {
+            class: 'btn',
+            onclick: () => navigate('reviewplan'),
+          }, icon('check'), '复习计划')))),
 
     h('div', { class: 'card' },
       h('div', { class: 'card-head' }, h('h3', { text: '词典与核对' })),
@@ -2121,7 +2480,7 @@ function screenSettings() {
     h('div', { class: 'card' },
       h('div', { class: 'card-head' }, h('h3', { text: '关于' })),
       h('div', { class: 'card-body stack', style: 'gap:8px' },
-        h('div', { class: 'hint-text', text: '词忆 v1.2.1 · 纯本地离线背单词' }),
+        h('div', { class: 'hint-text', text: '词忆 v1.3.0 · 纯本地离线背单词' }),
         h('div', { class: 'hint-text', text: '词典数据来源：ECDICT（MIT 开源英汉词典）' }),
         h('div', { class: 'hint-text', text: '在线补充：dictionaryapi.dev' })))
   );
@@ -2239,6 +2598,8 @@ document.addEventListener('visibilitychange', () => {
 window.__APP__ = {
   S, navigate, render, startSession, nextQuestion, submitAnswer,
   importPasted, runTranslationCheck, getScreen: () => document.getElementById('screen'),
+  // 复习计划（供 UI 测试驱动）
+  startReviewSession, nextReviewQuestion, answerReview, ensureReviewDay,
 };
 
 boot();

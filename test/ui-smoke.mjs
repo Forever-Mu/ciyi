@@ -500,6 +500,88 @@ if (APP) {
   ok('题库作答不写入单词学习记录', dailyRecords < 10, dailyRecords);
   ok('题库不影响每日任务数',
     APP.S.db.get('SELECT COUNT(*) AS c FROM daily_tasks').c === tasksNow, '变了');
+
+  /* ==============================================================
+   *  手动复习计划
+   * ============================================================== */
+  APP.S.reviewSession = null;
+  APP.navigate('study');
+  ok('学习页有复习计划入口', !!findBtn(screen, '制定复习计划'));
+
+  APP.navigate('reviewplan');
+  const rpInit = screen.textContent || '';
+  ok('复习计划页显示制定表单', /制定复习计划/.test(rpInit), rpInit.slice(0, 120));
+  ok('有「每天复习多少词」', /每天复习多少词/.test(rpInit));
+  ok('有「复习多少天」', /复习多少天/.test(rpInit));
+  ok('有「复习哪些词库」', /复习哪些词库/.test(rpInit));
+  ok('显示预计覆盖', /可抽词数|计划容量|实际覆盖/.test(rpInit), rpInit.slice(0, 200));
+
+  // 填 每天 3 词 / 共 2 天
+  const numInputs = descendants(screen).filter(
+    (n) => n.tagName === 'INPUT' && n._attrs && n._attrs.type === 'number'
+  );
+  ok('有两个数字输入框', numInputs.length >= 2, numInputs.length);
+  numInputs[0].value = '3';
+  numInputs[0].dispatch('input');
+  numInputs[1].value = '2';
+  numInputs[1].dispatch('input');
+  await new Promise((r) => setTimeout(r, 60));
+
+  const startBtn = findBtn(screen, '开始复习计划');
+  ok('有开始按钮', !!startBtn);
+  startBtn.click();
+  await new Promise((r) => setTimeout(r, 200));
+
+  const planRow = APP.S.db.get(`SELECT * FROM review_plan WHERE status='active'`);
+  ok('计划已创建', !!planRow);
+  eq('每天 3 词', planRow.words_per_day, 3);
+  eq('共 2 天', planRow.days, 2);
+
+  const day1Tasks = APP.S.db.get(
+    'SELECT COUNT(*) AS c FROM review_plan_tasks WHERE local_date=?', [APP.S.date]
+  ).c;
+  eq('当天分配了 3 个词', day1Tasks, 3);
+
+  const rpTxt = screen.textContent || '';
+  ok('页面显示进行中', /复习进行中/.test(rpTxt), rpTxt.slice(0, 150));
+  ok('显示第 X 天', /第 \d+ 天 \/ 共 2 天/.test(rpTxt), rpTxt.slice(0, 150));
+
+  // 开始复习
+  const goBtn = findBtn(screen, '开始今日复习');
+  ok('有开始今日复习按钮', !!goBtn, rpTxt.slice(0, 200));
+  goBtn.click();
+  await new Promise((r) => setTimeout(r, 200));
+
+  ok('进入复习界面', !!APP.S.reviewSession);
+  ok('有当前题目', !!APP.S.reviewSession.current);
+  ok('题目类型标签是手动复习',
+    /手动复习/.test(screen.textContent || ''), (screen.textContent || '').slice(0, 120));
+
+  // 答一题
+  const rvCur = APP.S.reviewSession.current;
+  if (rvCur.q.type === 'spell') {
+    APP.answerReview(rvCur.q.answer);
+  } else {
+    APP.answerReview(APP.buildAnswerIndex ? APP.buildAnswerIndex(rvCur.q) : rvCur.q.answerIndex);
+  }
+  await new Promise((r) => setTimeout(r, 150));
+
+  ok('答完显示反馈', /回答正确|答错了/.test(screen.textContent || ''),
+    (screen.textContent || '').slice(0, 150));
+
+  const doneTasks = APP.S.db.get(
+    `SELECT COUNT(*) AS c FROM review_plan_tasks WHERE status='done'`
+  ).c;
+  eq('任务被标记完成', doneTasks, 1);
+  eq('复习记录写入', APP.S.db.get('SELECT COUNT(*) AS c FROM review_plan_records').c, 1);
+
+  // 手动复习不碰自动复习
+  eq('没有写 learning_records 之外的东西',
+    APP.S.db.get('SELECT COUNT(*) AS c FROM learning_records').c, dailyRecords);
+
+  // 结束计划
+  const beforeCancel = APP.S.db.get(`SELECT COUNT(*) AS c FROM review_plan WHERE status='active'`).c;
+  eq('仍有一个 active 计划', beforeCancel, 1);
 }
 
 /* ================================================================

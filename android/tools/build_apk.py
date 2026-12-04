@@ -182,7 +182,7 @@ def main():
          "-R", compiled, "--auto-add-overlay",
          "-A", assets,
          "--min-sdk-version", MIN_SDK, "--target-sdk-version", TARGET_SDK,
-         "--version-code", "7", "--version-name", "1.2.1"], "aapt2 link")
+         "--version-code", "8", "--version-name", "1.3.0"], "aapt2 link")
     log("      基础 APK %.0f KB" % (os.path.getsize(base_apk) / 1024.0))
 
     # ---------- 4) javac ----------

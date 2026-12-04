@@ -189,6 +189,42 @@ export const DDL = [
   `CREATE INDEX IF NOT EXISTS ix_qr_question ON quiz_records(question_id)`,
   `CREATE INDEX IF NOT EXISTS ix_qr_bank ON quiz_records(bank_id)`,
 
+  /* ------------------------------------------------ 手动复习计划 */
+  // 与 SM-2 自动复习完全独立：自己定每天多少词、复习多少天、复习哪些词库，
+  // 单词从选中的词库里随机抽。不写 review_schedule，不污染间隔重复。
+  `CREATE TABLE IF NOT EXISTS review_plan (
+     id            INTEGER PRIMARY KEY AUTOINCREMENT,
+     started_at    TEXT    NOT NULL,
+     days          INTEGER NOT NULL,
+     words_per_day INTEGER NOT NULL,
+     list_ids      TEXT    NOT NULL,          -- JSON 数组
+     status        TEXT    NOT NULL DEFAULT 'active',  -- active | finished | cancelled
+     created_at    TEXT    NOT NULL,
+     finished_at   TEXT
+   )`,
+
+  `CREATE TABLE IF NOT EXISTS review_plan_tasks (
+     id         INTEGER PRIMARY KEY AUTOINCREMENT,
+     plan_id    INTEGER NOT NULL REFERENCES review_plan(id) ON DELETE CASCADE,
+     local_date TEXT    NOT NULL,
+     word_id    INTEGER NOT NULL REFERENCES words(id) ON DELETE CASCADE,
+     position   INTEGER NOT NULL DEFAULT 0,
+     status     TEXT    NOT NULL DEFAULT 'pending',   -- pending | done
+     created_at TEXT    NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS ix_rpt_day ON review_plan_tasks(plan_id, local_date, status)`,
+  `CREATE INDEX IF NOT EXISTS ix_rpt_word ON review_plan_tasks(plan_id, word_id)`,
+
+  `CREATE TABLE IF NOT EXISTS review_plan_records (
+     id         INTEGER PRIMARY KEY AUTOINCREMENT,
+     plan_id    INTEGER NOT NULL REFERENCES review_plan(id) ON DELETE CASCADE,
+     word_id    INTEGER NOT NULL REFERENCES words(id) ON DELETE CASCADE,
+     is_correct INTEGER NOT NULL,
+     local_date TEXT    NOT NULL,
+     created_at TEXT    NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS ix_rpr_plan ON review_plan_records(plan_id)`,
+
   /* ------------------------------------------------ 设置 */
   `CREATE TABLE IF NOT EXISTS app_settings (
      key   TEXT PRIMARY KEY,
@@ -202,6 +238,8 @@ export const DEFAULT_SETTINGS = {
   question_types: 'en2cn,cn2en,spell,en2def',
   spelling_enabled: '1',
   auto_phonetic: '1',
+  review_per_day: '50',
+  review_days: '7',
   reinforce_extra: '2',
   reinforce_max: '3',
   dict_online_enabled: '1',

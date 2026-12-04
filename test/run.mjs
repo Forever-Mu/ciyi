@@ -25,6 +25,11 @@ import {
 import { buildQuestion, gradeAnswer, gradeSpelling, makeRng, activeTypes, phoneticOf } from '../core/quiz.js';
 import { stripListNumber } from '../core/text.js';
 import {
+  createReviewPlan, getActiveReviewPlan, ensureReviewDay, getReviewQueue,
+  recordReviewAnswer, reviewPlanStats, estimateReviewPlan, cancelReviewPlan,
+  deleteReviewPlan, countCandidateWords, parseListIds,
+} from '../core/reviewplan.js';
+import {
   parseQuestionText, parseQuestionLines, toHalfWidth, normalizeAnswerLetters,
   matchOption, matchQuestionStart, extractAnswer, splitInlineOptions, tryParseTableRow,
   finalizeQuestion, createBank, addQuestions, listBanks, getBank, deleteBank,
@@ -1704,6 +1709,216 @@ section('23. 题库入库与练习');
   // 空括号是填空占位，不能当成答案
   const blank = parseQuestionText('1. 题目（  ）\nA. 甲\nB. 乙\n答案：A');
   eq('空括号不当答案', blank.questions[0].answer, 'A');
+}
+
+/* ================================================================
+ *  24. 手动复习计划
+ * ================================================================ */
+section('24. 手动复习计划');
+
+{
+  const db = freshDb();
+  const a = seedWords(db, 40, 'kao');
+  const b = commitImport(db, {
+    name: '四级', sourceType: 'paste',
+    rows: Array.from({ length: 30 }, (_, i) => ({
+      word: 'cet' + String(i).padStart(3, '0'), display: 'cet' + String(i).padStart(3, '0'),
+      translation: '释义' + i, originalTranslation: '释义' + i, pos: [],
+      ukIpa: '', usIpa: '', example: '', exampleTranslation: '', keep: true,
+    })),
+  });
+
+  const listIds = db.all('SELECT id, name FROM word_lists').map((r) => r.id);
+  eq('两个词库', listIds.length, 2);
+
+  // ---- 候选词与估算 ----
+  eq('不选词库 = 全部候选', countCandidateWords(db, []), 70);
+  eq('只选一个词库', countCandidateWords(db, [listIds[0]]), 40);
+
+  const est = estimateReviewPlan(db, { days: 5, wordsPerDay: 10, listIds: [listIds[0]] });
+  eq('估算：候选 40', est.candidates, 40);
+  eq('估算：容量 50', est.capacity, 50);
+  eq('估算：实际覆盖 40', est.covered, 40);
+  eq('估算：缺 10', est.shortage, 10);
+  eq('估算：实际需要 4 天', est.effectiveDays, 4);
+
+  // ---- 创建计划 ----
+  const plan = createReviewPlan(db, { days: 5, wordsPerDay: 10, listIds: [listIds[0]], date: D1 });
+  ok('计划创建成功', plan.ok && plan.planId > 0);
+  eq('每天词数', plan.wordsPerDay, 10);
+  eq('天数', plan.days, 5);
+  ok('有进行中的计划', !!getActiveReviewPlan(db));
+
+  // 参数越界要被夹住
+  const p2 = createReviewPlan(db, { days: 9999, wordsPerDay: -5, listIds: [], date: D1 });
+  eq('天数上限夹到 365', p2.days, 365);
+  eq('词数下限夹到 1', p2.wordsPerDay, 1);
+  eq('只允许一个 active 计划',
+    db.get(`SELECT COUNT(*) AS c FROM review_plan WHERE status='active'`).c, 1);
+
+  // 回到第一个计划
+  cancelReviewPlan(db, D1);
+  const planA = createReviewPlan(db, { days: 5, wordsPerDay: 10, listIds: [listIds[0]], date: D1 });
+
+  // ---- 第一天抽词 ----
+  const day1 = ensureReviewDay(db, D1);
+  eq('第 1 天分配 10 词', day1.total, 10);
+  eq('第 1 天待复习 10', day1.pending, 10);
+  eq('天数序号正确', day1.dayIndex, 1);
+
+  const q1 = getReviewQueue(db, D1);
+  eq('队列 10 条', q1.length, 10);
+  ok('只抽了选中词库的词',
+    q1.every((x) => x.word.startsWith('kao')),
+    q1.map((x) => x.word).slice(0, 3));
+  ok('每个词都带释义', q1.every((x) => x.confirmed_translation || x.original_translation));
+
+  // 幂等：同一天再调用不会重复生成
+  const again = ensureReviewDay(db, D1);
+  eq('重复调用不新增', again.total, 10);
+
+  // ---- 作答 ----
+  recordReviewAnswer(db, {
+    taskId: q1[0].task_id, wordId: q1[0].word_id, planId: planA.planId,
+    isCorrect: true, date: D1,
+  });
+  recordReviewAnswer(db, {
+    taskId: q1[1].task_id, wordId: q1[1].word_id, planId: planA.planId,
+    isCorrect: false, date: D1,
+  });
+  const afterAnswer = getReviewQueue(db, D1);
+  eq('答过的从队列消失', afterAnswer.length, 8);
+  eq('已做计数 +2', ensureReviewDay(db, D1).done, 2);
+
+  // 已做的词不会再被抽到
+  const assigned = db.all(
+    'SELECT word_id FROM review_plan_tasks WHERE plan_id=?', [planA.planId]
+  ).map((r) => r.word_id);
+  eq('已分配词不重复', new Set(assigned).size, assigned.length);
+
+  // ---- 第二天：不重复第一天 ----
+  const D2 = addDays(D1, 1);
+  const day2 = ensureReviewDay(db, D2);
+  eq('第 2 天 10 词', day2.total, 10);
+  const q2 = getReviewQueue(db, D2);
+  const day1Words = new Set(q1.map((x) => x.word_id));
+  ok('第 2 天不重复第 1 天的词',
+    q2.every((x) => !day1Words.has(x.word_id)),
+    q2.map((x) => x.word));
+
+  // ---- 覆盖完毕后自动结束 ----
+  for (let i = 2; i < 5; i++) {
+    ensureReviewDay(db, addDays(D1, i));
+  }
+  const allAssigned = db.all(
+    'SELECT word_id FROM review_plan_tasks WHERE plan_id=?', [planA.planId]
+  ).map((r) => r.word_id);
+  eq('5 天共分配 40 词（正好覆盖选中的词库）', new Set(allAssigned).size, 40);
+  eq('分配总数不超过候选数', allAssigned.length, 40);
+
+  // ---- 统计 ----
+  const st = reviewPlanStats(db, planA.planId);
+  eq('统计：总分配 40', st.total, 40);
+  eq('统计：已完成 2', st.done, 2);
+  eq('统计：作答 2 次', st.attempts, 2);
+  eq('统计：答对 1', st.correct, 1);
+  eq('统计：正确率 50', st.accuracy, 50);
+  eq('统计：候选词数', st.candidates, 40);
+
+  // ---- 结束后不再抽词 ----
+  cancelReviewPlan(db, addDays(D1, 5));
+  eq('取消后没有 active 计划', getActiveReviewPlan(db), null);
+  const afterCancel = ensureReviewDay(db, addDays(D1, 6));
+  eq('取消后不再分配', afterCancel.total || 0, 0);
+}
+
+{
+  // ---- 关键：手动复习不能污染自动复习和每日任务 ----
+  const db = freshDb();
+  seedAndPlan(db, 20);
+  ensureDailyTasks(db, D1);
+
+  const tasksBefore = JSON.stringify(
+    db.all('SELECT id, kind, word_id, status FROM daily_tasks ORDER BY id')
+  );
+  const schedBefore = JSON.stringify(
+    db.all('SELECT word_id, due_at, interval_days, ease FROM review_schedule ORDER BY word_id')
+  );
+  const recBefore = db.get('SELECT COUNT(*) AS c FROM learning_records').c;
+
+  const plan = createReviewPlan(db, { days: 3, wordsPerDay: 5, listIds: [], date: D1 });
+  const day = ensureReviewDay(db, D1);
+  ok('分配到了词', day.total > 0, day);
+
+  const q = getReviewQueue(db, D1);
+  for (const it of q) {
+    recordReviewAnswer(db, {
+      taskId: it.task_id, wordId: it.word_id, planId: plan.planId,
+      isCorrect: true, date: D1,
+    });
+  }
+
+  eq('每日任务完全没变',
+    JSON.stringify(db.all('SELECT id, kind, word_id, status FROM daily_tasks ORDER BY id')),
+    tasksBefore);
+  eq('复习计划（SM-2）完全没变',
+    JSON.stringify(db.all('SELECT word_id, due_at, interval_days, ease FROM review_schedule ORDER BY word_id')),
+    schedBefore);
+  eq('不写 learning_records',
+    db.get('SELECT COUNT(*) AS c FROM learning_records').c, recBefore);
+
+  ok('但手动复习自己记了账',
+    db.get('SELECT COUNT(*) AS c FROM review_plan_records').c > 0);
+
+  // 单词统计也不该被影响
+  const st = getStats(db);
+  eq('未学词数不变', st.studied, db.get('SELECT COUNT(*) AS c FROM learning_records').c);
+}
+
+{
+  // ---- 词库选择：只抽选中的 ----
+  const db = freshDb();
+  seedWords(db, 10, 'aaa');
+  commitImport(db, {
+    name: '另一本', sourceType: 'paste',
+    rows: Array.from({ length: 10 }, (_, i) => ({
+      word: 'bbb' + i, display: 'bbb' + i, translation: '义' + i,
+      originalTranslation: '义' + i, pos: [], ukIpa: '', usIpa: '',
+      example: '', exampleTranslation: '', keep: true,
+    })),
+  });
+  const ids = db.all('SELECT id, name FROM word_lists ORDER BY id');
+  const onlyB = ids.find((x) => x.name === '另一本');
+
+  createReviewPlan(db, { days: 2, wordsPerDay: 5, listIds: [onlyB.id], date: D1 });
+  ensureReviewDay(db, D1);
+  const q = getReviewQueue(db, D1);
+  eq('抽到 5 词', q.length, 5);
+  ok('全部来自选中词库', q.every((x) => x.word.startsWith('bbb')), q.map((x) => x.word));
+
+  // 计划里存的 list_ids 要能解析回来
+  const p = getActiveReviewPlan(db);
+  eq('list_ids 可解析', parseListIds(p), [onlyB.id]);
+
+  // 删除计划连带清任务
+  deleteReviewPlan(db, p.id);
+  eq('计划删除后任务也没了',
+    db.get('SELECT COUNT(*) AS c FROM review_plan_tasks').c, 0);
+}
+
+{
+  // ---- 没有可选词时不能崩 ----
+  const db = freshDb();
+  eq('空库候选 0', countCandidateWords(db, []), 0);
+  const est = estimateReviewPlan(db, { days: 7, wordsPerDay: 50, listIds: [] });
+  eq('空库估算覆盖 0', est.covered, 0);
+  eq('空库实际天数 0', est.effectiveDays, 0);
+
+  const p = createReviewPlan(db, { days: 7, wordsPerDay: 50, listIds: [], date: D1 });
+  ok('空库也能建计划（不会崩）', p.ok, p);
+  const day = ensureReviewDay(db, D1);
+  eq('空库不分配词', day.total, 0);
+  eq('空库队列为空', getReviewQueue(db, D1).length, 0);
 }
 
 /* ================================================================
